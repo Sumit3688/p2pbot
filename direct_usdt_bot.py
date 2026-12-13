@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 import os
 import sqlite3
@@ -10,6 +11,7 @@ from telegram import (
     ReplyKeyboardMarkup,
     Update,
 )
+from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -38,10 +40,10 @@ SUPPORT_HANDLE = os.getenv("SUPPORT_HANDLE", "@YourSupportUsername")
 WELCOME_PHOTO = os.getenv("WELCOME_PHOTO", "6138610995002281197.jpg").strip()
 SAFE_SELL_PHOTO = os.getenv("SAFE_SELL_PHOTO", "6138610995002281198.jpg").strip()
 
-# Same USDT deposit address across BEP20 / ERC20 / MATIC / TRC20 networks
+# Tera USDT deposit address (1-click copy via <code>)
 USDT_DEPOSIT_ADDRESS = os.getenv(
     "USDT_DEPOSIT_ADDRESS",
-    "0x970051d62c604d59a7c9939da335e166ea70f35b",
+    "0xc335e66980bb4c06e73e1c454d197eacfdcf3f98",
 ).strip()
 
 # Tiered rates: (min_usd, max_usd_or_None, rate_inr) -> 99, 100, 103, 104
@@ -367,14 +369,14 @@ def admin_order_keyboard(order_id: int) -> InlineKeyboardMarkup:
 
 def welcome_caption() -> str:
     return (
-        f"★ Welcome To {BOT_TITLE}, where you can Sell & Buy Crypto Easily 💧\n\n"
+        f"★ Welcome To {html.escape(BOT_TITLE)}, where you can Sell & Buy Crypto Easily 💧\n\n"
         f"What is your objective?"
     )
 
 
 def safe_sell_caption() -> str:
     return (
-        f"Welcome to {BOT_TITLE} 👋\n\n"
+        f"Welcome to {html.escape(BOT_TITLE)} 👋\n\n"
         f"⚡ SAFE SELL — A trusted platform to Sell Crypto Instantly and "
         f"receive SAFE & GUARANTEED INR ₹ directly.\n\n"
         f"Choose an option below to get started 👇"
@@ -402,20 +404,28 @@ async def send_or_edit_screen(
                     chat_id=query.message.chat_id,
                     photo=photo_obj,
                     caption=text,
+                    parse_mode=ParseMode.HTML,
                     reply_markup=reply_markup,
                 )
                 return
             try:
                 if query.message.photo:
                     await query.edit_message_caption(
-                        caption=text, reply_markup=reply_markup
+                        caption=text,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=reply_markup,
                     )
                 else:
-                    await query.edit_message_text(text=text, reply_markup=reply_markup)
+                    await query.edit_message_text(
+                        text=text,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=reply_markup,
+                    )
             except Exception:
                 await context.bot.send_message(
                     chat_id=query.message.chat_id,
                     text=text,
+                    parse_mode=ParseMode.HTML,
                     reply_markup=reply_markup,
                 )
         else:
@@ -425,11 +435,15 @@ async def send_or_edit_screen(
                     chat_id=chat_id,
                     photo=photo_obj,
                     caption=text,
+                    parse_mode=ParseMode.HTML,
                     reply_markup=reply_markup,
                 )
             else:
                 await context.bot.send_message(
-                    chat_id=chat_id, text=text, reply_markup=reply_markup
+                    chat_id=chat_id,
+                    text=text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=reply_markup,
                 )
     finally:
         if hasattr(photo_obj, "close"):
@@ -511,8 +525,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg = (
             "Important - You may get funds in multiple shots, if the order is "
             "bigger than 25K₹ ⚡ (100% Safe)\n\n"
-            f"EXCHANGE RATES FOR {mode} 👇\n\n"
-            f"{tiers_str}\n\n"
+            f"EXCHANGE RATES FOR {html.escape(mode)} 👇\n\n"
+            f"{html.escape(tiers_str)}\n\n"
             "Enter Amount in $ you want to sell : 🪙"
         )
         await send_or_edit_screen(
@@ -534,7 +548,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         update_order_selection(order_id, token=token)
         msg = (
             f"You will receive approx: ₹{payout_inr:.2f}🪙\n\n"
-            f"Select Network Chain for {token} 👇"
+            f"Select Network Chain for {html.escape(token)} 👇"
         )
         await send_or_edit_screen(
             update,
@@ -569,12 +583,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         _, _, _, _, _, _, token, _, addr, _, _ = order
         token = token or "USDT"
+        safe_addr = html.escape(addr or USDT_DEPOSIT_ADDRESS)
         update_order_selection(order_id, network=network)
         msg = (
-            f"💎 Token: {token}\n"
-            f"🔗 Network: {network}\n\n"
-            f"Pay on the address below 👇:\n"
-            f"{addr}\n\n"
+            f"💎 Token: {html.escape(token)}\n"
+            f"🔗 Network: {html.escape(network)}\n\n"
+            f"Pay on the address below 👇 (tap to copy):\n"
+            f"<code>{safe_addr}</code>\n\n"
             f"⚠️ Note: Send exact amount or more. Any extra will be added "
             f"to your wallet balance.\n\n"
             f"After payment, click 'CHECK PAYMENT' below to send proof."
@@ -594,7 +609,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         payout_inr = order[5] if order else 0.0
         msg = (
             f"You will receive approx: ₹{payout_inr:.2f}🪙\n\n"
-            f"Select Network Chain for {token} 👇"
+            f"Select Network Chain for {html.escape(token)} 👇"
         )
         await send_or_edit_screen(
             update,
@@ -631,7 +646,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["awaiting_saved_payment"] = True
         curr = saved_pay if saved_pay else "Not set yet"
         msg = (
-            f"Saved Payment Method:\n{curr}\n\n"
+            f"Saved Payment Method:\n{html.escape(curr)}\n\n"
             f"Send your UPI ID or Bank/CDM details in a message to update it."
         )
         await send_or_edit_screen(
@@ -648,7 +663,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         balance_usd, saved_pay, _, _ = get_user_data(user.id)
         msg = (
             f"💰 Wallet Balance: ${balance_usd:.2f}\n"
-            f"🏦 Saved Payment: {saved_pay or 'Not set'}"
+            f"🏦 Saved Payment: {html.escape(saved_pay or 'Not set')}"
         )
         await send_or_edit_screen(
             update,
@@ -716,7 +731,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "support":
-        msg = f"Need help with an order or payment?\nContact: {SUPPORT_HANDLE}"
+        msg = f"Need help with an order or payment?\nContact: {html.escape(SUPPORT_HANDLE)}"
         await send_or_edit_screen(
             update,
             context,
@@ -791,7 +806,8 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         conn.close()
         context.user_data.pop("awaiting_saved_payment", None)
         await update.message.reply_text(
-            f"✅ Saved payment method updated:\n{raw_text}",
+            f"✅ Saved payment method updated:\n{html.escape(raw_text)}",
+            parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("⬅️ BACK", callback_data="safe_sell")]]
             ),
@@ -814,13 +830,14 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         order = get_order(proof_order_id)
         _, saved_pay, _, _ = get_user_data(user.id)
         if order and ADMIN_ID:
-            _, uid, mode, amt_usd, rate_inr, payout_inr, token, network, _, _, ptext = order
+            _, uid, mode, amt_usd, rate_inr, payout_inr, token, network, addr, _, ptext = order
             admin_msg = (
                 f"🔔 New Sell Order Proof — Order #{proof_order_id}\n"
                 f"User: @{user.username or 'N/A'} (ID: {uid})\n"
                 f"Mode: {mode} | Rate: ₹{rate_inr:.1f}\n"
                 f"Amount: ${amt_usd:.2f} -> Payout: ₹{payout_inr:.2f}\n"
                 f"Token/Net: {token or 'USDT'} / {network or 'BEP20'}\n"
+                f"Address: {addr}\n"
                 f"Saved Payment: {saved_pay or 'Not set'}\n"
                 f"Proof: {ptext}"
             )
