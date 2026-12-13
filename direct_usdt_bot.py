@@ -1,992 +1,924 @@
-#!/usr/bin/env python3
-"""
-direct_usdt_bot.py — Telegram Instant USDT Exchange Bot (BEP20 <-> INR).
-
-Stack:
-- python-telegram-bot 21.6 (async, polling)
-- SQLite (sqlite3) for settings and orders
-- aiohttp health-check server for 24/7 free hosting (Render / Koyeb + UptimeRobot)
-
-Run:
-    export BOT_TOKEN="123456:ABC..."        # required
-    export ADMIN_IDS="6514661620,111222333"  # optional, comma-separated
-    python direct_usdt_bot.py
-"""
-
-from __future__ import annotations
-
 import asyncio
-import html
-import io
 import logging
-import math
 import os
-import re
-import secrets
 import sqlite3
-import sys
-from contextlib import closing
-from datetime import datetime, timezone
-from typing import Optional
-from urllib.parse import quote
-
-import qrcode
+from datetime import datetime
 from aiohttp import web
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    KeyboardButton,
     ReplyKeyboardMarkup,
     Update,
 )
-from telegram.constants import ParseMode
-from telegram.error import TelegramError
 from telegram.ext import (
     Application,
-    ApplicationBuilder,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
-    ConversationHandler,
     MessageHandler,
     filters,
 )
 
-# ---------------------------------------------------------------------------
-# Configuration (environment variables with fallback defaults)
-# ---------------------------------------------------------------------------
-
-BOT_TOKEN: str = os.getenv("BOT_TOKEN", "")
-
-
-def _parse_admin_ids(raw: Optional[str]) -> set[int]:
-    default = {6514661620}
-    if not raw:
-        return default
-    ids: set[int] = set()
-    for part in raw.split(","):
-        part = part.strip()
-        if part.lstrip("-").isdigit():
-            ids.add(int(part))
-    return ids or default
-
-
-ADMIN_IDS: set[int] = _parse_admin_ids(os.getenv("ADMIN_IDS"))
-ADMIN_UPI_ID: str = os.getenv("ADMIN_UPI_ID", "prajwal106@fam")
-ADMIN_UPI_NAME: str = os.getenv("ADMIN_UPI_NAME", "escrow")
-ADMIN_USDT_BEP20: str = os.getenv(
-    "ADMIN_USDT_BEP20", "0xc335e66980bb4c06e73e1c454d197eacfdcf3f98"
-)  # BNB Smart Chain (BEP20)
-DEFAULT_BUY_RATE: float = float(os.getenv("DEFAULT_BUY_RATE", "98.00"))
-DEFAULT_SELL_RATE: float = float(os.getenv("DEFAULT_SELL_RATE", "102.00"))  # UPI / CDM / IMPS payouts
-MIN_USDT: float = float(os.getenv("MIN_USDT", "1.0"))  # no upper limit
-PORT: int = int(os.getenv("PORT", "10000"))
-DB_PATH: str = os.getenv("DB_PATH", "direct_usdt.db")
-
-# ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
-
 logging.basicConfig(
-    format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logger = logging.getLogger("direct_usdt_bot")
+logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Constants: menu, states, validation patterns
-# ---------------------------------------------------------------------------
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "6514661620"))
+PORT = int(os.getenv("PORT", "10000"))
+DB_PATH = os.getenv("DB_PATH", "direct_usdt.db")
 
-BTN_BUY = "🟢 Buy USDT"
-BTN_SELL = "🔴 Sell USDT"
-BTN_RATES = "📈 Live Rates"
-BTN_ORDERS = "📜 My Orders"
-MENU_BUTTONS = (BTN_BUY, BTN_SELL, BTN_RATES, BTN_ORDERS)
+# --- CUSTOMIZATION & RATES CONFIG ---
+BOT_TITLE = "PW P2P BOT"
+SUPPORT_HANDLE = os.getenv("SUPPORT_HANDLE", "@YourSupportUsername")
 
-MAIN_MENU = ReplyKeyboardMarkup(
-    [
-        [KeyboardButton(BTN_BUY), KeyboardButton(BTN_SELL)],
-        [KeyboardButton(BTN_RATES), KeyboardButton(BTN_ORDERS)],
-    ],
-    resize_keyboard=True,
-    is_persistent=True,
-)
+# Repo root mein upload ki gayi images ke exact names
+WELCOME_PHOTO = os.getenv("WELCOME_PHOTO", "6138610995002281197.jpg").strip()
+SAFE_SELL_PHOTO = os.getenv("SAFE_SELL_PHOTO", "6138610995002281198.jpg").strip()
 
-(
-    BUY_AMOUNT,
-    BUY_WALLET,
-    BUY_PROOF,
-    SELL_AMOUNT,
-    SELL_DEST,
-    SELL_PROOF,
-) = range(6)
+# Same USDT deposit address across BEP20 / ERC20 / MATIC / TRC20 networks
+USDT_DEPOSIT_ADDRESS = os.getenv(
+    "USDT_DEPOSIT_ADDRESS",
+    "0x970051d62c604d59a7c9939da335e166ea70f35b",
+).strip()
 
-BEP20_ADDRESS_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
-TX_HASH_RE = re.compile(r"^0x[a-fA-F0-9]{64}$")
-UTR_RE = re.compile(r"^\d{12}$")
-UPI_ID_RE = re.compile(r"^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z][a-zA-Z0-9.\-]{1,64}$")
+# Tiered rates: (min_usd, max_usd_or_None, rate_inr) -> 99, 100, 103, 104
+RATE_TIERS = [
+    (10.0, 600.0, 99.0),
+    (601.0, 2000.0, 100.0),
+    (2001.0, 5000.0, 103.0),
+    (5001.0, None, 104.0),
+]
 
-STATUS_PENDING = "PENDING_ADMIN"
-STATUS_COMPLETED = "COMPLETED"
-STATUS_REJECTED = "REJECTED"
+TOKENS = [
+    ("BTC", "BTC Temporarily Disabled", False),
+    ("ETH", "ETH", True),
+    ("USDT", "USDT", True),
+]
 
-ORDER_BUY = "BUY"
-ORDER_SELL = "SELL"
-
-MENU_TEXT_FILTER = filters.Text(list(MENU_BUTTONS))
-FREE_TEXT = filters.TEXT & ~filters.COMMAND & ~MENU_TEXT_FILTER
-
-# ---------------------------------------------------------------------------
-# Database layer
-# ---------------------------------------------------------------------------
+NETWORKS = ["BEP20", "ERC20", "MATIC", "TRC20"]
 
 
-def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=30, isolation_level=None)  # autocommit
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA busy_timeout=30000;")
-    return conn
+def get_rate_for_amount(amount_usd: float) -> float:
+    for low, high, rate in RATE_TIERS:
+        if high is None:
+            if amount_usd >= low:
+                return rate
+        else:
+            if low <= amount_usd <= high:
+                return rate
+    return RATE_TIERS[0][2]
 
 
-def init_db() -> None:
-    with closing(_connect()) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS settings (
-                key   TEXT PRIMARY KEY,
-                value TEXT
-            )
-            """
+def format_rate_tiers_text() -> str:
+    lines = []
+    for low, high, rate in RATE_TIERS:
+        if high is None:
+            lines.append(f"▪ ${int(low)}+ : {rate:.1f}₹")
+        else:
+            lines.append(f"▪ ${int(low)}-${int(high)} : {rate:.1f}₹")
+    return "\n".join(lines)
+
+
+def resolve_photo_input(photo_source: str):
+    if not photo_source:
+        return None
+    if photo_source.startswith(("http://", "https://")):
+        return photo_source
+    if os.path.isfile(photo_source):
+        return open(photo_source, "rb")
+    logger.warning("Photo file not found: %s", photo_source)
+    return None
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            balance_usd REAL DEFAULT 0.0,
+            saved_payment TEXT DEFAULT '',
+            completed_orders INTEGER DEFAULT 0,
+            total_volume_usd REAL DEFAULT 0.0,
+            created_at TEXT
         )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS orders (
-                order_id         TEXT PRIMARY KEY,
-                user_id          INTEGER,
-                username         TEXT,
-                order_type       TEXT,
-                usdt_amount      REAL,
-                rate             REAL,
-                inr_amount       REAL,
-                user_destination TEXT,
-                tx_proof         TEXT,
-                status           TEXT,
-                created_at       TIMESTAMP
-            )
-            """
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status)")
-        defaults = {
-            "buy_rate": f"{DEFAULT_BUY_RATE:.2f}",
-            "sell_rate": f"{DEFAULT_SELL_RATE:.2f}",
-            "upi_id": ADMIN_UPI_ID,
-            "upi_name": ADMIN_UPI_NAME,
-            "bep20_wallet": ADMIN_USDT_BEP20,
-        }
-        conn.executemany(
-            "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
-            list(defaults.items()),
-        )
-    logger.info("Database ready at %s", os.path.abspath(DB_PATH))
-
-
-def get_setting(key: str, default: str = "") -> str:
-    with closing(_connect()) as conn:
-        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-    return row["value"] if row else default
-
-
-def set_settings(values: dict[str, str]) -> None:
-    with closing(_connect()) as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            conn.executemany(
-                "INSERT INTO settings (key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                list(values.items()),
-            )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-
-
-def get_rates() -> tuple[float, float]:
-    buy = float(get_setting("buy_rate", f"{DEFAULT_BUY_RATE}"))
-    sell = float(get_setting("sell_rate", f"{DEFAULT_SELL_RATE}"))
-    return buy, sell
-
-
-def get_payment_details() -> tuple[str, str, str]:
-    return (
-        get_setting("upi_id", ADMIN_UPI_ID),
-        get_setting("upi_name", ADMIN_UPI_NAME),
-        get_setting("bep20_wallet", ADMIN_USDT_BEP20),
+        """
     )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            mode TEXT,
+            amount_usd REAL,
+            rate_inr REAL,
+            payout_inr REAL,
+            token TEXT,
+            network TEXT,
+            address TEXT,
+            status TEXT DEFAULT 'AWAITING_PROOF',
+            proof_text TEXT DEFAULT '',
+            created_at TEXT
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
 
 
-def generate_order_id(order_type: str) -> str:
-    prefix = "B" if order_type == ORDER_BUY else "S"
-    stamp = datetime.now(timezone.utc).strftime("%y%m%d%H%M%S")
-    return f"{prefix}{stamp}{secrets.token_hex(2).upper()}"
+def ensure_user(user):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT user_id FROM users WHERE user_id = ?", (user.id,))
+    row = cur.fetchone()
+    if not row:
+        cur.execute(
+            """
+            INSERT INTO users (user_id, username, first_name, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                user.id,
+                user.username or "",
+                user.first_name or "",
+                datetime.utcnow().isoformat(),
+            ),
+        )
+        conn.commit()
+    conn.close()
+
+
+def get_user_data(user_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT balance_usd, saved_payment, completed_orders, total_volume_usd
+        FROM users WHERE user_id = ?
+        """,
+        (user_id,),
+    )
+    row = cur.fetchone()
+    conn.close()
+    if not row:
+        return (0.0, "", 0, 0.0)
+    return row
+
+
+def get_global_stats():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) FROM users")
+    total_users = cur.fetchone()[0]
+    cur.execute(
+        "SELECT COUNT(*), COALESCE(SUM(amount_usd), 0) FROM orders WHERE status = 'APPROVED'"
+    )
+    approved_count, approved_vol = cur.fetchone()
+    conn.close()
+    return total_users, approved_count, float(approved_vol or 0.0)
 
 
 def create_order(
-    *,
-    user_id: int,
-    username: str,
-    order_type: str,
-    usdt_amount: float,
-    rate: float,
-    inr_amount: float,
-    user_destination: str,
-    tx_proof: str,
-) -> str:
-    with closing(_connect()) as conn:
-        for _ in range(5):
-            order_id = generate_order_id(order_type)
-            try:
-                conn.execute(
-                    """
-                    INSERT INTO orders (
-                        order_id, user_id, username, order_type, usdt_amount, rate,
-                        inr_amount, user_destination, tx_proof, status, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        order_id,
-                        user_id,
-                        username,
-                        order_type,
-                        usdt_amount,
-                        rate,
-                        inr_amount,
-                        user_destination,
-                        tx_proof,
-                        STATUS_PENDING,
-                        datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-                    ),
-                )
-                return order_id
-            except sqlite3.IntegrityError:
-                continue
-    raise RuntimeError("Could not generate a unique order id")
+    user_id: int, mode: str, amount_usd: float, rate_inr: float, payout_inr: float
+) -> int:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO orders (user_id, mode, amount_usd, rate_inr, payout_inr, address, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            user_id,
+            mode,
+            amount_usd,
+            rate_inr,
+            payout_inr,
+            USDT_DEPOSIT_ADDRESS,
+            datetime.utcnow().isoformat(),
+        ),
+    )
+    order_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return order_id
 
 
-def get_order(order_id: str) -> Optional[sqlite3.Row]:
-    with closing(_connect()) as conn:
-        return conn.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,)).fetchone()
-
-
-def transition_order(order_id: str, new_status: str) -> bool:
-    """Atomically move an order out of PENDING_ADMIN. Returns False if already processed."""
-    with closing(_connect()) as conn:
-        cur = conn.execute(
-            "UPDATE orders SET status = ? WHERE order_id = ? AND status = ?",
-            (new_status, order_id, STATUS_PENDING),
+def update_order_selection(
+    order_id: int, token: str | None = None, network: str | None = None
+):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    if token is not None:
+        cur.execute("UPDATE orders SET token = ? WHERE id = ?", (token, order_id))
+    if network is not None:
+        cur.execute(
+            "UPDATE orders SET network = ?, address = ? WHERE id = ?",
+            (network, USDT_DEPOSIT_ADDRESS, order_id),
         )
-        return cur.rowcount == 1
+    conn.commit()
+    conn.close()
 
 
-def get_user_orders(user_id: int, limit: int = 10) -> list[sqlite3.Row]:
-    with closing(_connect()) as conn:
-        return conn.execute(
-            "SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
-            (user_id, limit),
-        ).fetchall()
-
-
-def get_pending_orders() -> list[sqlite3.Row]:
-    with closing(_connect()) as conn:
-        return conn.execute(
-            "SELECT * FROM orders WHERE status = ? ORDER BY created_at ASC, rowid ASC",
-            (STATUS_PENDING,),
-        ).fetchall()
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def esc(value: object) -> str:
-    return html.escape(str(value), quote=False)
-
-
-def fmt_usdt(value: float) -> str:
-    text = f"{value:,.6f}".rstrip("0").rstrip(".")
-    return text or "0"
-
-
-def fmt_inr(value: float) -> str:
-    return f"₹{value:,.2f}"
-
-
-def parse_amount(text: str) -> Optional[float]:
-    cleaned = text.strip().replace(",", "").replace(" ", "")
-    if cleaned.lower().endswith("usdt"):
-        cleaned = cleaned[:-4]
-    try:
-        value = float(cleaned)
-    except ValueError:
-        return None
-    if math.isnan(value) or math.isinf(value):
-        return None
-    return round(value, 6)
-
-
-def display_name(update: Update) -> str:
-    user = update.effective_user
-    if user is None:
-        return "unknown"
-    if user.username:
-        return f"@{user.username}"
-    return user.full_name or str(user.id)
-
-
-def is_admin(update: Update) -> bool:
-    user = update.effective_user
-    return bool(user and user.id in ADMIN_IDS)
-
-
-def build_upi_qr(upi_id: str, upi_name: str, inr_amount: float) -> io.BytesIO:
-    uri = (
-        f"upi://pay?pa={quote(upi_id, safe='@.-_')}"
-        f"&pn={quote(upi_name)}"
-        f"&am={inr_amount:.2f}"
-        f"&cu=INR"
+def get_order(order_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT id, user_id, mode, amount_usd, rate_inr, payout_inr, token, network, address, status, proof_text
+        FROM orders WHERE id = ?
+        """,
+        (order_id,),
     )
-    qr = qrcode.QRCode(
-        version=None,
-        error_correction=qrcode.constants.ERROR_CORRECT_M,
-        box_size=10,
-        border=4,
+    row = cur.fetchone()
+    conn.close()
+    return row
+
+
+def set_order_status(order_id: int, status: str, proof_text: str | None = None):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    if proof_text is not None:
+        cur.execute(
+            "UPDATE orders SET status = ?, proof_text = ? WHERE id = ?",
+            (status, proof_text, order_id),
+        )
+    else:
+        cur.execute("UPDATE orders SET status = ? WHERE id = ?", (status, order_id))
+    conn.commit()
+    conn.close()
+    if status == "APPROVED":
+        order = get_order(order_id)
+        if order:
+            _, uid, _, amt_usd, _, _, _, _, _, _, _ = order
+            conn2 = sqlite3.connect(DB_PATH)
+            cur2 = conn2.cursor()
+            cur2.execute(
+                """
+                UPDATE users
+                SET completed_orders = completed_orders + 1,
+                    total_volume_usd = total_volume_usd + ?
+                WHERE user_id = ?
+                """,
+                (amt_usd, uid),
+            )
+            conn2.commit()
+            conn2.close()
+
+
+# --- KEYBOARDS ---
+def main_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("SAFE SELL [EXPRESS]", callback_data="safe_sell")],
+            [
+                InlineKeyboardButton("POST AD", callback_data="post_ad"),
+                InlineKeyboardButton("WALLET 💰", callback_data="wallet"),
+            ],
+            [
+                InlineKeyboardButton("📊 My Stats", callback_data="my_stats"),
+                InlineKeyboardButton("📈 Global Stats", callback_data="global_stats"),
+            ],
+        ]
     )
-    qr.add_data(uri)
-    qr.make(fit=True)
-    image = qr.make_image(fill_color="black", back_color="white")
-    buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
-    buffer.seek(0)
-    buffer.name = "upi_qr.png"
-    return buffer
 
 
-def admin_keyboard(order_id: str) -> InlineKeyboardMarkup:
+def safe_sell_keyboard(balance_usd: float) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("SELL CRYPTO ⚡", callback_data="sell_crypto")],
+            [InlineKeyboardButton("Saved Payment Methods", callback_data="saved_payment")],
+            [InlineKeyboardButton(f"💰 Balance: ${balance_usd:.2f}", callback_data="wallet")],
+            [InlineKeyboardButton("Support", callback_data="support")],
+            [InlineKeyboardButton("⬅️ BACK", callback_data="home")],
+        ]
+    )
+
+
+def payment_modes_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("UPI 🏦 ( Available)", callback_data="mode_UPI")],
+            [InlineKeyboardButton("IMPS 🏛️ ( Available)", callback_data="mode_IMPS")],
+            [InlineKeyboardButton("CDM 🏧 ( Available)", callback_data="mode_CDM")],
+            [InlineKeyboardButton("⬅️ BACK", callback_data="safe_sell")],
+        ]
+    )
+
+
+def back_to_modes_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("⬅️ BACK", callback_data="sell_crypto")]]
+    )
+
+
+def tokens_keyboard(order_id: int) -> InlineKeyboardMarkup:
+    rows = []
+    top_row = []
+    for code, label, enabled in TOKENS:
+        if code in ("BTC", "ETH"):
+            cb = f"tok_{code}_{order_id}" if enabled else "noop_disabled"
+            top_row.append(InlineKeyboardButton(label, callback_data=cb))
+    if top_row:
+        rows.append(top_row)
+    rows.append([InlineKeyboardButton("USDT", callback_data=f"tok_USDT_{order_id}")])
+    rows.append([InlineKeyboardButton("⬅️ BACK", callback_data="sell_crypto")])
+    return InlineKeyboardMarkup(rows)
+
+
+def networks_keyboard(order_id: int) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(net, callback_data=f"net_{net}_{order_id}")]
+        for net in NETWORKS
+    ]
+    rows.append([InlineKeyboardButton("⬅️ BACK", callback_data=f"back_tok_{order_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def payment_check_keyboard(order_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("✅ Approve & Mark Sent", callback_data=f"ord_ok:{order_id}"),
-                InlineKeyboardButton("❌ Reject Order", callback_data=f"ord_no:{order_id}"),
+                InlineKeyboardButton(
+                    "CHECK PAYMENT ✅", callback_data=f"check_pay_{order_id}"
+                )
+            ],
+            [InlineKeyboardButton("⬅️ BACK", callback_data=f"back_net_{order_id}")],
+        ]
+    )
+
+
+def admin_order_keyboard(order_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Approve Order", callback_data=f"adm_ok_{order_id}"),
+                InlineKeyboardButton("❌ Reject Order", callback_data=f"adm_no_{order_id}"),
             ]
         ]
     )
 
 
-def order_summary_html(order: sqlite3.Row) -> str:
-    proof = order["tx_proof"] or "-"
-    if proof.startswith("PHOTO:"):
-        proof_text = "📷 Screenshot (attached)"
-    else:
-        proof_text = f"<code>{esc(proof)}</code>"
-    if order["order_type"] == ORDER_BUY:
-        header = "🟢 <b>BUY order</b> (user pays INR → receives USDT BEP20)"
-        dest_label = "User BEP20 wallet"
-        proof_label = "UPI UTR / Ref"
-    else:
-        header = "🔴 <b>SELL order</b> (user sends USDT BEP20 → receives INR)"
-        dest_label = "User payout (UPI / Bank)"
-        proof_label = "BEP20 TxID"
+def welcome_caption() -> str:
     return (
-        f"{header}\n\n"
-        f"🆔 Order: <code>{esc(order['order_id'])}</code>\n"
-        f"👤 User: {esc(order['username'])} (<code>{order['user_id']}</code>)\n"
-        f"💵 USDT: <b>{fmt_usdt(order['usdt_amount'])}</b>\n"
-        f"📊 Rate: {fmt_inr(order['rate'])}\n"
-        f"💰 INR: <b>{fmt_inr(order['inr_amount'])}</b>\n"
-        f"🎯 {dest_label}: <code>{esc(order['user_destination'])}</code>\n"
-        f"🧾 {proof_label}: {proof_text}\n"
-        f"⏱ Created (UTC): {esc(order['created_at'])}\n"
-        f"📌 Status: <b>{esc(order['status'])}</b>"
+        f"★ Welcome To {BOT_TITLE}, where you can Sell & Buy Crypto Easily 💧\n\n"
+        f"What is your objective?"
     )
 
 
-async def notify_admins(context: ContextTypes.DEFAULT_TYPE, order_id: str) -> None:
-    order = get_order(order_id)
-    if order is None:
-        return
-    text = "🚨 <b>New order awaiting approval</b>\n\n" + order_summary_html(order)
-    proof = order["tx_proof"] or ""
-    for admin_id in ADMIN_IDS:
-        try:
-            if proof.startswith("PHOTO:"):
+def safe_sell_caption() -> str:
+    return (
+        f"Welcome to {BOT_TITLE} 👋\n\n"
+        f"⚡ SAFE SELL — A trusted platform to Sell Crypto Instantly and "
+        f"receive SAFE & GUARANTEED INR ₹ directly.\n\n"
+        f"Choose an option below to get started 👇"
+    )
+
+
+async def send_or_edit_screen(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    text: str,
+    reply_markup: InlineKeyboardMarkup,
+    photo_source: str = "",
+):
+    query = update.callback_query
+    photo_obj = resolve_photo_input(photo_source)
+    try:
+        if query:
+            await query.answer()
+            if photo_obj is not None:
+                try:
+                    await query.message.delete()
+                except Exception:
+                    pass
                 await context.bot.send_photo(
-                    chat_id=admin_id,
-                    photo=proof.split(":", 1)[1],
+                    chat_id=query.message.chat_id,
+                    photo=photo_obj,
                     caption=text,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=admin_keyboard(order_id),
+                    reply_markup=reply_markup,
+                )
+                return
+            try:
+                if query.message.photo:
+                    await query.edit_message_caption(
+                        caption=text, reply_markup=reply_markup
+                    )
+                else:
+                    await query.edit_message_text(text=text, reply_markup=reply_markup)
+            except Exception:
+                await context.bot.send_message(
+                    chat_id=query.message.chat_id,
+                    text=text,
+                    reply_markup=reply_markup,
+                )
+        else:
+            chat_id = update.effective_chat.id
+            if photo_obj is not None:
+                await context.bot.send_photo(
+                    chat_id=chat_id,
+                    photo=photo_obj,
+                    caption=text,
+                    reply_markup=reply_markup,
                 )
             else:
                 await context.bot.send_message(
-                    chat_id=admin_id,
-                    text=text,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=admin_keyboard(order_id),
+                    chat_id=chat_id, text=text, reply_markup=reply_markup
                 )
-        except TelegramError as exc:
-            logger.warning("Could not alert admin %s about %s: %s", admin_id, order_id, exc)
+    finally:
+        if hasattr(photo_obj, "close"):
+            photo_obj.close()
 
 
-def extract_proof(update: Update, pattern: re.Pattern[str]) -> Optional[str]:
-    """Return proof string ('PHOTO:<file_id>' or matched text), or None if invalid."""
-    message = update.effective_message
-    if message is None:
-        return None
-    if message.photo:
-        return f"PHOTO:{message.photo[-1].file_id}"
-    if message.document and (message.document.mime_type or "").startswith("image/"):
-        return f"PHOTO:{message.document.file_id}"
-    if message.text:
-        value = message.text.strip().replace(" ", "")
-        if pattern.match(value):
-            return value
-    return None
-
-
-# ---------------------------------------------------------------------------
-# General handlers
-# ---------------------------------------------------------------------------
-
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+# --- COMMANDS ---
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ensure_user(update.effective_user)
     context.user_data.clear()
-    user = update.effective_user
-    name = esc(user.first_name if user else "there")
-    buy, sell = get_rates()
-    await update.effective_message.reply_text(
-        f"👋 Welcome, <b>{name}</b>!\n\n"
-        "⚡ <b>Instant USDT Exchange</b> — BEP20 (BNB Smart Chain) ⇄ INR\n\n"
-        f"🟢 Buy rate: <b>{fmt_inr(buy)}</b> / USDT\n"
-        f"🔴 Sell rate: <b>{fmt_inr(sell)}</b> / USDT\n"
-        f"📉 Minimum order: <b>{fmt_usdt(MIN_USDT)} USDT</b> · no maximum\n\n"
-        "Choose an option below. Send /cancel at any time to stop an order.",
-        parse_mode=ParseMode.HTML,
-        reply_markup=MAIN_MENU,
+
+    quick_bar = ReplyKeyboardMarkup(
+        [["/start"]],
+        resize_keyboard=True,
+        one_time_keyboard=False,
     )
-    return ConversationHandler.END
+    if update.message:
+        await update.message.reply_text("Loading menu...", reply_markup=quick_bar)
 
-
-async def live_rates(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data.clear()
-    buy, sell = get_rates()
-    await update.effective_message.reply_text(
-        "📈 <b>Live Rates</b>\n\n"
-        f"🟢 <b>Buy USDT:</b> {fmt_inr(buy)} per USDT\n"
-        "     You pay INR via UPI → receive USDT (BEP20)\n\n"
-        f"🔴 <b>Sell USDT:</b> {fmt_inr(sell)} per USDT\n"
-        "     You send USDT (BEP20) → receive INR via UPI / CDM / IMPS\n\n"
-        f"📉 Minimum: {fmt_usdt(MIN_USDT)} USDT · no maximum",
-        parse_mode=ParseMode.HTML,
-        reply_markup=MAIN_MENU,
-    )
-    return ConversationHandler.END
-
-
-async def my_orders(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data.clear()
-    orders = get_user_orders(update.effective_user.id)
-    if not orders:
-        await update.effective_message.reply_text(
-            "📜 You have no orders yet. Tap 🟢 Buy USDT or 🔴 Sell USDT to start.",
-            reply_markup=MAIN_MENU,
-        )
-        return ConversationHandler.END
-    status_icon = {STATUS_PENDING: "⏳", STATUS_COMPLETED: "✅", STATUS_REJECTED: "❌"}
-    lines = ["📜 <b>Your last orders</b>\n"]
-    for o in orders:
-        icon = status_icon.get(o["status"], "•")
-        side = "🟢 BUY" if o["order_type"] == ORDER_BUY else "🔴 SELL"
-        lines.append(
-            f"{icon} <code>{esc(o['order_id'])}</code> · {side}\n"
-            f"     {fmt_usdt(o['usdt_amount'])} USDT @ {fmt_inr(o['rate'])} = "
-            f"<b>{fmt_inr(o['inr_amount'])}</b>\n"
-            f"     {esc(o['status'])} · {esc(o['created_at'])} UTC"
-        )
-    await update.effective_message.reply_text(
-        "\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=MAIN_MENU
-    )
-    return ConversationHandler.END
-
-
-async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data.clear()
-    await update.effective_message.reply_text(
-        "❎ Order cancelled. Nothing was submitted.", reply_markup=MAIN_MENU
-    )
-    return ConversationHandler.END
-
-
-async def unknown_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.effective_message.reply_text(
-        "Please choose an option from the menu below.", reply_markup=MAIN_MENU
+    await send_or_edit_screen(
+        update,
+        context,
+        text=welcome_caption(),
+        reply_markup=main_menu_keyboard(),
+        photo_source=WELCOME_PHOTO,
     )
 
 
-# ---------------------------------------------------------------------------
-# Buy flow: user pays INR -> receives USDT BEP20
-# ---------------------------------------------------------------------------
-
-
-async def buy_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data.clear()
-    buy_rate, _ = get_rates()
-    context.user_data["rate"] = buy_rate
-    await update.effective_message.reply_text(
-        "🟢 <b>Buy USDT (BEP20)</b>\n\n"
-        f"📊 Live Buy Rate: <b>{fmt_inr(buy_rate)}</b> per USDT\n"
-        f"📉 Minimum: {fmt_usdt(MIN_USDT)} USDT · no maximum\n\n"
-        "✍️ How many <b>USDT</b> do you want to buy? (e.g. <code>100</code>)\n\n"
-        "Send /cancel to stop.",
-        parse_mode=ParseMode.HTML,
-        reply_markup=MAIN_MENU,
-    )
-    return BUY_AMOUNT
-
-
-async def buy_amount(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    amount = parse_amount(update.effective_message.text or "")
-    if amount is None or amount < MIN_USDT:
-        await update.effective_message.reply_text(
-            f"⚠️ Please enter a valid number of at least {fmt_usdt(MIN_USDT)} USDT (e.g. 50 or 125.5)."
-        )
-        return BUY_AMOUNT
-    rate = context.user_data.get("rate") or get_rates()[0]
-    inr_amount = round(amount * rate, 2)
-    context.user_data.update({"usdt_amount": amount, "rate": rate, "inr_amount": inr_amount})
-    await update.effective_message.reply_text(
-        f"💵 You buy: <b>{fmt_usdt(amount)} USDT</b>\n"
-        f"📊 Rate: {fmt_inr(rate)}\n"
-        f"💰 You pay: <b>{fmt_inr(inr_amount)}</b>\n\n"
-        "📬 Now send your <b>USDT BEP20 wallet address</b> (BNB Smart Chain).\n"
-        "It must start with <code>0x</code> followed by 40 hex characters.",
-        parse_mode=ParseMode.HTML,
-    )
-    return BUY_WALLET
-
-
-async def buy_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    wallet = (update.effective_message.text or "").strip()
-    if not BEP20_ADDRESS_RE.match(wallet):
-        await update.effective_message.reply_text(
-            "⚠️ That is not a valid BEP20 address. It must be 0x followed by 40 hex characters "
-            "(42 characters in total). Please send it again."
-        )
-        return BUY_WALLET
-    context.user_data["destination"] = wallet
-    upi_id, upi_name, _ = get_payment_details()
-    inr_amount: float = context.user_data["inr_amount"]
-    qr_image = build_upi_qr(upi_id, upi_name, inr_amount)
-    await update.effective_message.reply_photo(
-        photo=qr_image,
-        caption=(
-            "📲 <b>Scan &amp; pay with any UPI app</b>\n\n"
-            f"🏦 UPI ID: <code>{esc(upi_id)}</code>\n"
-            f"👤 Payee name: <b>{esc(upi_name)}</b>\n"
-            f"💰 Pay exactly: <b>{fmt_inr(inr_amount)}</b>\n\n"
-            f"🎯 USDT will be sent to:\n<code>{esc(wallet)}</code>\n\n"
-            "✅ After paying, reply with your <b>12-digit UPI UTR / Reference number</b> "
-            "or send a <b>screenshot</b> of the payment."
-        ),
-        parse_mode=ParseMode.HTML,
-    )
-    return BUY_PROOF
-
-
-async def buy_proof(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    proof = extract_proof(update, UTR_RE)
-    if proof is None:
-        await update.effective_message.reply_text(
-            "⚠️ Please send the 12-digit UPI UTR / Reference number (digits only) "
-            "or a screenshot of the payment."
-        )
-        return BUY_PROOF
-    data = context.user_data
-    try:
-        order_id = create_order(
-            user_id=update.effective_user.id,
-            username=display_name(update),
-            order_type=ORDER_BUY,
-            usdt_amount=data["usdt_amount"],
-            rate=data["rate"],
-            inr_amount=data["inr_amount"],
-            user_destination=data["destination"],
-            tx_proof=proof,
-        )
-    except KeyError:
-        data.clear()
-        await update.effective_message.reply_text(
-            "⚠️ Your session expired. Please start again.", reply_markup=MAIN_MENU
-        )
-        return ConversationHandler.END
-    await update.effective_message.reply_text(
-        "✅ <b>Order submitted!</b>\n\n"
-        f"🆔 Order ID: <code>{esc(order_id)}</code>\n"
-        f"💵 {fmt_usdt(data['usdt_amount'])} USDT for {fmt_inr(data['inr_amount'])}\n"
-        "⏳ Status: awaiting admin verification.\n\n"
-        "You will get a message here as soon as your USDT is sent.",
-        parse_mode=ParseMode.HTML,
-        reply_markup=MAIN_MENU,
-    )
-    data.clear()
-    await notify_admins(context, order_id)
-    return ConversationHandler.END
-
-
-# ---------------------------------------------------------------------------
-# Sell flow: user sends USDT BEP20 -> receives INR via UPI / CDM / IMPS
-# ---------------------------------------------------------------------------
-
-
-async def sell_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data.clear()
-    _, sell_rate = get_rates()
-    context.user_data["rate"] = sell_rate
-    await update.effective_message.reply_text(
-        "🔴 <b>Sell USDT (BEP20)</b>\n\n"
-        f"📊 Live Sell Rate: <b>{fmt_inr(sell_rate)}</b> per USDT\n"
-        "🏦 Payout via UPI / CDM / IMPS\n"
-        f"📉 Minimum: {fmt_usdt(MIN_USDT)} USDT · no maximum\n\n"
-        "✍️ How many <b>USDT</b> do you want to sell? (e.g. <code>100</code>)\n\n"
-        "Send /cancel to stop.",
-        parse_mode=ParseMode.HTML,
-        reply_markup=MAIN_MENU,
-    )
-    return SELL_AMOUNT
-
-
-async def sell_amount(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    amount = parse_amount(update.effective_message.text or "")
-    if amount is None or amount < MIN_USDT:
-        await update.effective_message.reply_text(
-            f"⚠️ Please enter a valid number of at least {fmt_usdt(MIN_USDT)} USDT (e.g. 50 or 125.5)."
-        )
-        return SELL_AMOUNT
-    rate = context.user_data.get("rate") or get_rates()[1]
-    inr_amount = round(amount * rate, 2)
-    context.user_data.update({"usdt_amount": amount, "rate": rate, "inr_amount": inr_amount})
-    await update.effective_message.reply_text(
-        f"💵 You sell: <b>{fmt_usdt(amount)} USDT</b>\n"
-        f"📊 Rate: {fmt_inr(rate)}\n"
-        f"💰 You receive: <b>{fmt_inr(inr_amount)}</b>\n\n"
-        "🏦 Where should we send your INR? Send <b>one</b> of:\n"
-        "• your <b>UPI ID</b> (e.g. <code>name@okaxis</code>), or\n"
-        "• <b>bank details</b> for IMPS / CDM:\n"
-        "<code>Account No: 123456789012\nIFSC: SBIN0001234\nName: Your Name</code>",
-        parse_mode=ParseMode.HTML,
-    )
-    return SELL_DEST
-
-
-async def sell_destination(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    dest = (update.effective_message.text or "").strip()
-    compact = dest.replace(" ", "")
-    looks_like_upi = bool(UPI_ID_RE.match(compact))
-    has_ifsc = bool(re.search(r"\b[A-Z]{4}0[A-Z0-9]{6}\b", dest.upper()))
-    has_account = bool(re.search(r"\d{9,18}", dest))
-    if not (looks_like_upi or (has_ifsc and has_account)) or len(dest) > 500:
-        await update.effective_message.reply_text(
-            "⚠️ Please send a valid UPI ID (e.g. name@okaxis) or full bank details "
-            "including Account No., IFSC and account holder name."
-        )
-        return SELL_DEST
-    context.user_data["destination"] = compact if looks_like_upi else dest
-    _, _, wallet = get_payment_details()
-    usdt_amount: float = context.user_data["usdt_amount"]
-    await update.effective_message.reply_text(
-        "📤 <b>Send USDT to our deposit address</b>\n\n"
-        "🌐 Network: <b>BNB Smart Chain (BEP20) ONLY</b>\n"
-        f"💵 Amount: <b>exactly {fmt_usdt(usdt_amount)} USDT</b>\n"
-        f"📬 Address (tap to copy):\n<code>{esc(wallet)}</code>\n\n"
-        "⚠️ Sending on any other network (TRC20, ERC20, etc.) will result in loss of funds.\n\n"
-        "✅ After sending, paste the <b>BEP20 Transaction Hash (TxID)</b> "
-        "(starts with 0x, 66 characters) or send a <b>screenshot</b> of the transfer.",
-        parse_mode=ParseMode.HTML,
-    )
-    return SELL_PROOF
-
-
-async def sell_proof(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    proof = extract_proof(update, TX_HASH_RE)
-    if proof is None:
-        await update.effective_message.reply_text(
-            "⚠️ Please paste a valid BEP20 transaction hash (0x followed by 64 hex characters) "
-            "or send a screenshot of the transfer."
-        )
-        return SELL_PROOF
-    data = context.user_data
-    try:
-        order_id = create_order(
-            user_id=update.effective_user.id,
-            username=display_name(update),
-            order_type=ORDER_SELL,
-            usdt_amount=data["usdt_amount"],
-            rate=data["rate"],
-            inr_amount=data["inr_amount"],
-            user_destination=data["destination"],
-            tx_proof=proof,
-        )
-    except KeyError:
-        data.clear()
-        await update.effective_message.reply_text(
-            "⚠️ Your session expired. Please start again.", reply_markup=MAIN_MENU
-        )
-        return ConversationHandler.END
-    await update.effective_message.reply_text(
-        "✅ <b>Order submitted!</b>\n\n"
-        f"🆔 Order ID: <code>{esc(order_id)}</code>\n"
-        f"💵 {fmt_usdt(data['usdt_amount'])} USDT → {fmt_inr(data['inr_amount'])}\n"
-        "⏳ Status: awaiting admin verification of your deposit.\n\n"
-        "You will get a message here as soon as your INR is sent.",
-        parse_mode=ParseMode.HTML,
-        reply_markup=MAIN_MENU,
-    )
-    data.clear()
-    await notify_admins(context, order_id)
-    return ConversationHandler.END
-
-
-# ---------------------------------------------------------------------------
-# Admin commands
-# ---------------------------------------------------------------------------
-
-
-async def setrates(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_admin(update):
-        await update.effective_message.reply_text("⛔ Admins only.")
-        return
-    if len(context.args) != 2:
-        await update.effective_message.reply_text(
-            "Usage: /setrates <buy_rate> <sell_rate>\nExample: /setrates 98 102"
-        )
-        return
-    buy = parse_amount(context.args[0])
-    sell = parse_amount(context.args[1])
-    if buy is None or sell is None or buy <= 0 or sell <= 0:
-        await update.effective_message.reply_text("⚠️ Both rates must be positive numbers.")
-        return
-    set_settings({"buy_rate": f"{buy:.2f}", "sell_rate": f"{sell:.2f}"})
-    logger.info("Admin %s set rates buy=%.2f sell=%.2f", update.effective_user.id, buy, sell)
-    await update.effective_message.reply_text(
-        f"✅ Rates updated.\n🟢 Buy: {fmt_inr(buy)}\n🔴 Sell: {fmt_inr(sell)}"
-    )
-
-
-async def setpayment(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_admin(update):
-        await update.effective_message.reply_text("⛔ Admins only.")
-        return
-    if len(context.args) != 2:
-        await update.effective_message.reply_text(
-            "Usage: /setpayment <upi_id> <bep20_wallet>\n"
-            "Example: /setpayment name@okaxis 0xAbC...123"
-        )
-        return
-    upi_id, wallet = context.args[0].strip(), context.args[1].strip()
-    if not UPI_ID_RE.match(upi_id):
-        await update.effective_message.reply_text("⚠️ Invalid UPI ID (expected something like name@bank).")
-        return
-    if not BEP20_ADDRESS_RE.match(wallet):
-        await update.effective_message.reply_text("⚠️ Invalid BEP20 address (expected 0x + 40 hex characters).")
-        return
-    set_settings({"upi_id": upi_id, "bep20_wallet": wallet})
-    logger.info("Admin %s updated payment details", update.effective_user.id)
-    await update.effective_message.reply_text(
-        f"✅ Payment details updated.\n🏦 UPI ID: {upi_id}\n📬 BEP20: {wallet}"
-    )
-
-
-async def pending(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_admin(update):
-        await update.effective_message.reply_text("⛔ Admins only.")
-        return
-    orders = get_pending_orders()
-    if not orders:
-        await update.effective_message.reply_text("✅ No pending orders.")
-        return
-    chunks: list[str] = []
-    current = f"⏳ <b>{len(orders)} pending order(s)</b>\n"
-    for o in orders:
-        side = "🟢 BUY" if o["order_type"] == ORDER_BUY else "🔴 SELL"
-        proof = o["tx_proof"] or "-"
-        proof_text = "📷 screenshot" if proof.startswith("PHOTO:") else esc(proof)
-        entry = (
-            f"\n<code>{esc(o['order_id'])}</code> · {side}\n"
-            f"👤 {esc(o['username'])} (<code>{o['user_id']}</code>)\n"
-            f"💵 {fmt_usdt(o['usdt_amount'])} USDT @ {fmt_inr(o['rate'])} = <b>{fmt_inr(o['inr_amount'])}</b>\n"
-            f"🎯 <code>{esc(o['user_destination'])}</code>\n"
-            f"🧾 {proof_text}\n"
-            f"⏱ {esc(o['created_at'])} UTC\n"
-        )
-        if len(current) + len(entry) > 3800:
-            chunks.append(current)
-            current = ""
-        current += entry
-    chunks.append(current)
-    for chunk in chunks:
-        await update.effective_message.reply_text(chunk, parse_mode=ParseMode.HTML)
-    for o in orders:
-        await update.effective_message.reply_text(
-            f"Action for <code>{esc(o['order_id'])}</code> ({fmt_inr(o['inr_amount'])}):",
-            parse_mode=ParseMode.HTML,
-            reply_markup=admin_keyboard(o["order_id"]),
-        )
-
-
-async def order_decision(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+# --- CALLBACKS ---
+async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    if not is_admin(update):
-        await query.answer("⛔ Admins only.", show_alert=True)
-        return
-    try:
-        action, order_id = (query.data or "").split(":", 1)
-    except ValueError:
-        await query.answer("Invalid action.", show_alert=True)
-        return
-    new_status = STATUS_COMPLETED if action == "ord_ok" else STATUS_REJECTED
+    user = query.from_user
+    ensure_user(user)
+    data = query.data or ""
 
-    if not transition_order(order_id, new_status):
+    if data == "noop_disabled":
+        await query.answer("This token is temporarily disabled.", show_alert=True)
+        return
+
+    if data == "home":
+        context.user_data.pop("awaiting_amount_mode", None)
+        context.user_data.pop("awaiting_proof_order_id", None)
+        context.user_data.pop("awaiting_saved_payment", None)
+        await send_or_edit_screen(
+            update,
+            context,
+            text=welcome_caption(),
+            reply_markup=main_menu_keyboard(),
+            photo_source=WELCOME_PHOTO,
+        )
+        return
+
+    if data == "safe_sell":
+        context.user_data.pop("awaiting_amount_mode", None)
+        balance_usd, _, _, _ = get_user_data(user.id)
+        await send_or_edit_screen(
+            update,
+            context,
+            text=safe_sell_caption(),
+            reply_markup=safe_sell_keyboard(balance_usd),
+            photo_source=SAFE_SELL_PHOTO,
+        )
+        return
+
+    if data == "sell_crypto":
+        context.user_data.pop("awaiting_amount_mode", None)
+        await send_or_edit_screen(
+            update,
+            context,
+            text="Sell your crypto in multiple methods 👇",
+            reply_markup=payment_modes_keyboard(),
+        )
+        return
+
+    if data.startswith("mode_"):
+        mode = data.split("_", 1)[1]
+        context.user_data["awaiting_amount_mode"] = mode
+        tiers_str = format_rate_tiers_text()
+        msg = (
+            "Important - You may get funds in multiple shots, if the order is "
+            "bigger than 25K₹ ⚡ (100% Safe)\n\n"
+            f"EXCHANGE RATES FOR {mode} 👇\n\n"
+            f"{tiers_str}\n\n"
+            "Enter Amount in $ you want to sell : 🪙"
+        )
+        await send_or_edit_screen(
+            update,
+            context,
+            text=msg,
+            reply_markup=back_to_modes_keyboard(),
+        )
+        return
+
+    if data.startswith("tok_"):
+        _, token, order_id_str = data.split("_", 2)
+        order_id = int(order_id_str)
         order = get_order(order_id)
-        status = order["status"] if order else "UNKNOWN"
-        await query.answer(f"Already {status}.", show_alert=True)
+        if not order:
+            await query.answer("Order not found.", show_alert=True)
+            return
+        _, _, _, _, _, payout_inr, _, _, _, _, _ = order
+        update_order_selection(order_id, token=token)
+        msg = (
+            f"You will receive approx: ₹{payout_inr:.2f}🪙\n\n"
+            f"Select Network Chain for {token} 👇"
+        )
+        await send_or_edit_screen(
+            update,
+            context,
+            text=msg,
+            reply_markup=networks_keyboard(order_id),
+        )
         return
 
-    order = get_order(order_id)
-    await query.answer(f"Order {new_status}")
-
-    if new_status == STATUS_COMPLETED:
-        user_msg = (
-            f"✅ <b>Order Completed!</b>\n\n"
-            f"🆔 Order ID: <code>{esc(order_id)}</code>\n"
-            f"💵 {fmt_usdt(order['usdt_amount'])} USDT · {fmt_inr(order['inr_amount'])}\n"
-            "Your funds have been processed."
+    if data.startswith("back_tok_"):
+        order_id = int(data.split("_")[2])
+        order = get_order(order_id)
+        payout_inr = order[5] if order else 0.0
+        msg = (
+            f"You will receive approx: ₹{payout_inr:.2f}🪙\n\n"
+            f"Select Your Crypto Token 👇"
         )
-        admin_badge = "✅ <b>APPROVED &amp; COMPLETED</b>"
-    else:
-        user_msg = (
-            f"❌ <b>Order Rejected</b>\n\n"
-            f"🆔 Order ID: <code>{esc(order_id)}</code>\n"
-            f"💵 {fmt_usdt(order['usdt_amount'])} USDT · {fmt_inr(order['inr_amount'])}\n"
-            "Please contact support if you have questions."
+        await send_or_edit_screen(
+            update,
+            context,
+            text=msg,
+            reply_markup=tokens_keyboard(order_id),
         )
-        admin_badge = "❌ <b>REJECTED</b>"
+        return
 
-    if order:
-        try:
-            await context.bot.send_message(
-                chat_id=order["user_id"], text=user_msg, parse_mode=ParseMode.HTML
+    if data.startswith("net_"):
+        _, network, order_id_str = data.split("_", 2)
+        order_id = int(order_id_str)
+        order = get_order(order_id)
+        if not order:
+            await query.answer("Order not found.", show_alert=True)
+            return
+        _, _, _, _, _, _, token, _, addr, _, _ = order
+        token = token or "USDT"
+        update_order_selection(order_id, network=network)
+        msg = (
+            f"💎 Token: {token}\n"
+            f"🔗 Network: {network}\n\n"
+            f"Pay on the address below 👇:\n"
+            f"{addr}\n\n"
+            f"⚠️ Note: Send exact amount or more. Any extra will be added "
+            f"to your wallet balance.\n\n"
+            f"After payment, click 'CHECK PAYMENT' below to send proof."
+        )
+        await send_or_edit_screen(
+            update,
+            context,
+            text=msg,
+            reply_markup=payment_check_keyboard(order_id),
+        )
+        return
+
+    if data.startswith("back_net_"):
+        order_id = int(data.split("_")[2])
+        order = get_order(order_id)
+        token = order[6] if order and order[6] else "USDT"
+        payout_inr = order[5] if order else 0.0
+        msg = (
+            f"You will receive approx: ₹{payout_inr:.2f}🪙\n\n"
+            f"Select Network Chain for {token} 👇"
+        )
+        await send_or_edit_screen(
+            update,
+            context,
+            text=msg,
+            reply_markup=networks_keyboard(order_id),
+        )
+        return
+
+    if data.startswith("check_pay_"):
+        order_id = int(data.split("_")[2])
+        order = get_order(order_id)
+        if not order:
+            await query.answer("Order not found.", show_alert=True)
+            return
+        context.user_data["awaiting_proof_order_id"] = order_id
+        msg = (
+            f"Order #{order_id}\n\n"
+            f"Please send your payment proof (TxID / Hash / Screenshot) now. "
+            f"Our team will verify and process your INR payout."
+        )
+        await send_or_edit_screen(
+            update,
+            context,
+            text=msg,
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⬅️ BACK", callback_data="safe_sell")]]
+            ),
+        )
+        return
+
+    if data == "saved_payment":
+        _, saved_pay, _, _ = get_user_data(user.id)
+        context.user_data["awaiting_saved_payment"] = True
+        curr = saved_pay if saved_pay else "Not set yet"
+        msg = (
+            f"Saved Payment Method:\n{curr}\n\n"
+            f"Send your UPI ID or Bank/CDM details in a message to update it."
+        )
+        await send_or_edit_screen(
+            update,
+            context,
+            text=msg,
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⬅️ BACK", callback_data="safe_sell")]]
+            ),
+        )
+        return
+
+    if data == "wallet":
+        balance_usd, saved_pay, _, _ = get_user_data(user.id)
+        msg = (
+            f"💰 Wallet Balance: ${balance_usd:.2f}\n"
+            f"🏦 Saved Payment: {saved_pay or 'Not set'}"
+        )
+        await send_or_edit_screen(
+            update,
+            context,
+            text=msg,
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⬅️ BACK", callback_data="safe_sell")]]
+            ),
+        )
+        return
+
+    if data == "my_stats":
+        balance_usd, _, completed_orders, total_vol = get_user_data(user.id)
+        msg = (
+            f"📊 My Stats\n\n"
+            f"• Completed Orders: {completed_orders}\n"
+            f"• Total Volume: ${total_vol:.2f}\n"
+            f"• Wallet Balance: ${balance_usd:.2f}"
+        )
+        await send_or_edit_screen(
+            update,
+            context,
+            text=msg,
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⬅️ BACK", callback_data="home")]]
+            ),
+        )
+        return
+
+    if data == "global_stats":
+        total_users, approved_count, approved_vol = get_global_stats()
+        msg = (
+            f"📈 Global Stats\n\n"
+            f"• Total Users: {total_users}\n"
+            f"• Completed Sell Orders: {approved_count}\n"
+            f"• Total Volume: ${approved_vol:.2f}"
+        )
+        await send_or_edit_screen(
+            update,
+            context,
+            text=msg,
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⬅️ BACK", callback_data="home")]]
+            ),
+        )
+        return
+
+    if data == "post_ad":
+        msg = (
+            "📢 POST AD\n\n"
+            "Custom P2P ads & bulk deals are handled directly via support. "
+            "Tap Support below to connect."
+        )
+        await send_or_edit_screen(
+            update,
+            context,
+            text=msg,
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("Support", callback_data="support")],
+                    [InlineKeyboardButton("⬅️ BACK", callback_data="home")],
+                ]
+            ),
+        )
+        return
+
+    if data == "support":
+        msg = f"Need help with an order or payment?\nContact: {SUPPORT_HANDLE}"
+        await send_or_edit_screen(
+            update,
+            context,
+            text=msg,
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⬅️ BACK", callback_data="safe_sell")]]
+            ),
+        )
+        return
+
+    if data.startswith("adm_ok_") or data.startswith("adm_no_"):
+        if user.id != ADMIN_ID:
+            await query.answer("Admin only.", show_alert=True)
+            return
+        parts = data.split("_")
+        action = parts[1]
+        order_id = int(parts[2])
+        order = get_order(order_id)
+        if not order:
+            await query.answer("Order not found.", show_alert=True)
+            return
+        _, uid, mode, amt_usd, rate_inr, payout_inr, token, network, _, _, _ = order
+        if action == "ok":
+            set_order_status(order_id, "APPROVED")
+            await query.edit_message_text(
+                f"{query.message.text}\n\n✅ APPROVED by Admin."
             )
-        except TelegramError as exc:
-            logger.warning("Could not notify user %s for %s: %s", order["user_id"], order_id, exc)
-
-    try:
-        updated_text = f"{admin_badge}\n\n" + order_summary_html(order) if order else admin_badge
-        if query.message.photo:
-            await query.edit_message_caption(caption=updated_text, parse_mode=ParseMode.HTML)
+            try:
+                await context.bot.send_message(
+                    chat_id=uid,
+                    text=(
+                        f"✅ Order #{order_id} Approved!\n"
+                        f"Amount: ${amt_usd:.2f} ({token or 'USDT'} / {network or 'BEP20'})\n"
+                        f"Payout ({mode}): ₹{payout_inr:.2f}"
+                    ),
+                )
+            except Exception:
+                pass
         else:
-            await query.edit_message_text(text=updated_text, parse_mode=ParseMode.HTML)
-    except TelegramError:
-        pass
+            set_order_status(order_id, "REJECTED")
+            await query.edit_message_text(
+                f"{query.message.text}\n\n❌ REJECTED by Admin."
+            )
+            try:
+                await context.bot.send_message(
+                    chat_id=uid,
+                    text=f"❌ Order #{order_id} was rejected. Please contact {SUPPORT_HANDLE} with your proof.",
+                )
+            except Exception:
+                pass
+        return
 
 
-# ---------------------------------------------------------------------------
-# Health check web server (for Render / Koyeb)
-# ---------------------------------------------------------------------------
+# --- TEXT / PHOTO MESSAGES ---
+async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message:
+        return
+    user = update.effective_user
+    ensure_user(user)
+    raw_text = (update.message.text or "").strip()
+
+    if context.user_data.get("awaiting_saved_payment"):
+        if not raw_text:
+            await update.message.reply_text("Please send text payment details.")
+            return
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE users SET saved_payment = ? WHERE user_id = ?", (raw_text, user.id)
+        )
+        conn.commit()
+        conn.close()
+        context.user_data.pop("awaiting_saved_payment", None)
+        await update.message.reply_text(
+            f"✅ Saved payment method updated:\n{raw_text}",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⬅️ BACK", callback_data="safe_sell")]]
+            ),
+        )
+        return
+
+    proof_order_id = context.user_data.get("awaiting_proof_order_id")
+    if proof_order_id:
+        proof_desc = raw_text
+        if update.message.photo:
+            file_id = update.message.photo[-1].file_id
+            proof_desc = f"[Photo: {file_id}] {update.message.caption or ''}".strip()
+        if not proof_desc:
+            await update.message.reply_text("Please send TxID/Hash or a screenshot.")
+            return
+
+        set_order_status(proof_order_id, "PROOF_SUBMITTED", proof_text=proof_desc)
+        context.user_data.pop("awaiting_proof_order_id", None)
+
+        order = get_order(proof_order_id)
+        _, saved_pay, _, _ = get_user_data(user.id)
+        if order and ADMIN_ID:
+            _, uid, mode, amt_usd, rate_inr, payout_inr, token, network, _, _, ptext = order
+            admin_msg = (
+                f"🔔 New Sell Order Proof — Order #{proof_order_id}\n"
+                f"User: @{user.username or 'N/A'} (ID: {uid})\n"
+                f"Mode: {mode} | Rate: ₹{rate_inr:.1f}\n"
+                f"Amount: ${amt_usd:.2f} -> Payout: ₹{payout_inr:.2f}\n"
+                f"Token/Net: {token or 'USDT'} / {network or 'BEP20'}\n"
+                f"Saved Payment: {saved_pay or 'Not set'}\n"
+                f"Proof: {ptext}"
+            )
+            try:
+                if update.message.photo:
+                    await context.bot.send_photo(
+                        chat_id=ADMIN_ID,
+                        photo=update.message.photo[-1].file_id,
+                        caption=admin_msg,
+                        reply_markup=admin_order_keyboard(proof_order_id),
+                    )
+                else:
+                    await context.bot.send_message(
+                        chat_id=ADMIN_ID,
+                        text=admin_msg,
+                        reply_markup=admin_order_keyboard(proof_order_id),
+                    )
+            except Exception as e:
+                logger.error("Failed to notify admin: %s", e)
+
+        await update.message.reply_text(
+            f"✅ Proof submitted for Order #{proof_order_id}!\n"
+            f"We will verify and process your payout shortly.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⬅️ BACK TO MENU", callback_data="home")]]
+            ),
+        )
+        return
+
+    mode = context.user_data.get("awaiting_amount_mode")
+    if mode:
+        cleaned = raw_text.replace("$", "").replace(",", "").strip()
+        try:
+            amount_usd = float(cleaned)
+        except ValueError:
+            await update.message.reply_text(
+                "Please enter a valid number in $ (for example: 100 or 250)."
+            )
+            return
+
+        if amount_usd < 10:
+            await update.message.reply_text(
+                "Minimum sell amount is $10. Please enter amount >= 10:"
+            )
+            return
+
+        rate_inr = get_rate_for_amount(amount_usd)
+        payout_inr = amount_usd * rate_inr
+        order_id = create_order(user.id, mode, amount_usd, rate_inr, payout_inr)
+        context.user_data.pop("awaiting_amount_mode", None)
+
+        msg = (
+            f"You will receive approx: ₹{payout_inr:.2f}🪙\n\n"
+            f"Select Your Crypto Token 👇"
+        )
+        await update.message.reply_text(
+            text=msg,
+            reply_markup=tokens_keyboard(order_id),
+        )
+        return
+
+    await update.message.reply_text(
+        "Tap /start to open the menu.",
+        reply_markup=main_menu_keyboard(),
+    )
 
 
-async def _health_handler(_request: web.Request) -> web.Response:
-    return web.Response(text="OK")
+# --- HEALTH SERVER FOR RENDER + UPTIMEROBOT ---
+async def health_handler(request):
+    return web.Response(text="OK", status=200)
 
 
-async def _start_health_server() -> web.AppRunner:
-    app = web.Application()
-    app.router.add_get("/", _health_handler)
-    app.router.add_get("/health", _health_handler)
-    runner = web.AppRunner(app)
+async def run_web_and_bot():
+    init_db()
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN environment variable is missing.")
+
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CallbackQueryHandler(callback_handler))
+    app.add_handler(MessageHandler(filters.TEXT | filters.PHOTO, text_handler))
+
+    web_app = web.Application()
+    web_app.router.add_get("/health", health_handler)
+    web_app.router.add_get("/", health_handler)
+
+    runner = web.AppRunner(web_app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    logger.info("Health-check server listening on 0.0.0.0:%s", PORT)
-    return runner
+    logger.info("Health server listening on 0.0.0.0:%s", PORT)
 
+    await app.initialize()
+    await app.start()
+    await app.updater.start_polling(drop_pending_updates=True)
+    logger.info("Bot polling started.")
 
-# ---------------------------------------------------------------------------
-# Entrypoint
-# ---------------------------------------------------------------------------
-
-
-async def _run_bot() -> None:
-    if not BOT_TOKEN:
-        logger.error("BOT_TOKEN environment variable is missing.")
-        sys.exit(1)
-
-    init_db()
-    runner = await _start_health_server()
-
-    app: Application = ApplicationBuilder().token(BOT_TOKEN).build()
-
-    conv_handler = ConversationHandler(
-        entry_points=[
-            MessageHandler(filters.Text([BTN_BUY]), buy_start),
-            MessageHandler(filters.Text([BTN_SELL]), sell_start),
-        ],
-        states={
-            BUY_AMOUNT: [MessageHandler(FREE_TEXT, buy_amount)],
-            BUY_WALLET: [MessageHandler(FREE_TEXT, buy_wallet)],
-            BUY_PROOF: [
-                MessageHandler(
-                    filters.PHOTO | filters.Document.IMAGE | FREE_TEXT, buy_proof
-                )
-            ],
-            SELL_AMOUNT: [MessageHandler(FREE_TEXT, sell_amount)],
-            SELL_DEST: [MessageHandler(FREE_TEXT, sell_destination)],
-            SELL_PROOF: [
-                MessageHandler(
-                    filters.PHOTO | filters.Document.IMAGE | FREE_TEXT, sell_proof
-                )
-            ],
-        },
-        fallbacks=[
-            CommandHandler("cancel", cancel),
-            CommandHandler("start", start),
-            MessageHandler(filters.Text([BTN_BUY]), buy_start),
-            MessageHandler(filters.Text([BTN_SELL]), sell_start),
-            MessageHandler(filters.Text([BTN_RATES]), live_rates),
-            MessageHandler(filters.Text([BTN_ORDERS]), my_orders),
-        ],
-    )
-
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("rates", live_rates))
-    app.add_handler(CommandHandler("orders", my_orders))
-    app.add_handler(CommandHandler("cancel", cancel))
-    app.add_handler(CommandHandler("setrates", setrates))
-    app.add_handler(CommandHandler("setpayment", setpayment))
-    app.add_handler(CommandHandler("pending", pending))
-    app.add_handler(CallbackQueryHandler(order_decision, pattern=r"^ord_(ok|no):"))
-    app.add_handler(conv_handler)
-    app.add_handler(MessageHandler(filters.Text([BTN_RATES]), live_rates))
-    app.add_handler(MessageHandler(filters.Text([BTN_ORDERS]), my_orders))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, unknown_text))
-
-    logger.info("Starting bot polling...")
     try:
-        await app.initialize()
-        await app.start()
-        await app.updater.start_polling(drop_pending_updates=True)
         while True:
             await asyncio.sleep(3600)
     finally:
@@ -996,14 +928,5 @@ async def _run_bot() -> None:
         await runner.cleanup()
 
 
-def main() -> None:
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        loop.run_until_complete(_run_bot())
-    finally:
-        loop.close()
-
-
 if __name__ == "__main__":
-    main()
+    asyncio.run(run_web_and_bot())
