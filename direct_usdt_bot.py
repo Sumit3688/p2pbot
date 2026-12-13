@@ -1,9 +1,3 @@
-import asyncio
-
-try:
-    asyncio.get_event_loop()
-except RuntimeError:
-    asyncio.set_event_loop(asyncio.new_event_loop())
 #!/usr/bin/env python3
 """
 direct_usdt_bot.py — Telegram Instant USDT Exchange Bot (BEP20 <-> INR).
@@ -20,7 +14,12 @@ Run:
 """
 
 from __future__ import annotations
+import asyncio
 
+try:
+    asyncio.get_event_loop()
+except RuntimeError:
+    asyncio.set_event_loop(asyncio.new_event_loop())
 import html
 import io
 import logging
