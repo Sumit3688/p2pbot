@@ -14,12 +14,8 @@ Run:
 """
 
 from __future__ import annotations
-import asyncio
 
-try:
-    asyncio.get_event_loop()
-except RuntimeError:
-    asyncio.set_event_loop(asyncio.new_event_loop())
+import asyncio
 import html
 import io
 import logging
@@ -446,7 +442,7 @@ async def notify_admins(context: ContextTypes.DEFAULT_TYPE, order_id: str) -> No
 
 
 def extract_proof(update: Update, pattern: re.Pattern[str]) -> Optional[str]:
-    """Return 'TEXT:<value>' style proof string, or None if invalid."""
+    """Return proof string ('PHOTO:<file_id>' or matched text), or None if invalid."""
     message = update.effective_message
     if message is None:
         return None
@@ -773,7 +769,9 @@ async def setrates(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.effective_message.reply_text("⛔ Admins only.")
         return
     if len(context.args) != 2:
-        await update.effective_message.reply_text("Usage: /setrates <buy_rate> <sell_rate>\nExample: /setrates 98 102")
+        await update.effective_message.reply_text(
+            "Usage: /setrates <buy_rate> <sell_rate>\nExample: /setrates 98 102"
+        )
         return
     buy = parse_amount(context.args[0])
     sell = parse_amount(context.args[1])
@@ -840,7 +838,6 @@ async def pending(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chunks.append(current)
     for chunk in chunks:
         await update.effective_message.reply_text(chunk, parse_mode=ParseMode.HTML)
-    # Re-send action buttons for each pending order so admins can act from here.
     for o in orders:
         await update.effective_message.reply_text(
             f"Action for <code>{esc(o['order_id'])}</code> ({fmt_inr(o['inr_amount'])}):",
@@ -863,180 +860,149 @@ async def order_decision(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     if not transition_order(order_id, new_status):
         order = get_order(order_id)
-        status = order["status"] if order else "NOT FOUND"
-        await query.answer(f"Already processed: {status}", show_alert=True)
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except TelegramError:
-            pass
+        status = order["status"] if order else "UNKNOWN"
+        await query.answer(f"Already {status}.", show_alert=True)
         return
 
     order = get_order(order_id)
-    admin_name = display_name(update)
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    verdict = "✅ <b>APPROVED &amp; SENT</b>" if new_status == STATUS_COMPLETED else "❌ <b>REJECTED</b>"
-    new_text = f"{order_summary_html(order)}\n\n{verdict} by {esc(admin_name)} at {stamp} UTC"
-    try:
-        if query.message and (query.message.photo or query.message.document):
-            await query.edit_message_caption(caption=new_text, parse_mode=ParseMode.HTML, reply_markup=None)
-        else:
-            await query.edit_message_text(text=new_text, parse_mode=ParseMode.HTML, reply_markup=None)
-    except TelegramError as exc:
-        logger.warning("Could not edit admin message for %s: %s", order_id, exc)
-    await query.answer("Order approved." if new_status == STATUS_COMPLETED else "Order rejected.")
-    logger.info("Order %s -> %s by %s", order_id, new_status, update.effective_user.id)
+    await query.answer(f"Order {new_status}")
 
     if new_status == STATUS_COMPLETED:
-        if order["order_type"] == ORDER_BUY:
-            user_text = (
-                "🎉 <b>Your Buy order is complete!</b>\n\n"
-                f"🆔 Order: <code>{esc(order_id)}</code>\n"
-                f"💵 <b>{fmt_usdt(order['usdt_amount'])} USDT</b> (BEP20) has been sent to:\n"
-                f"<code>{esc(order['user_destination'])}</code>\n\n"
-                "Thank you for trading with us!"
-            )
-        else:
-            user_text = (
-                "🎉 <b>Your Sell order is complete!</b>\n\n"
-                f"🆔 Order: <code>{esc(order_id)}</code>\n"
-                f"💰 <b>{fmt_inr(order['inr_amount'])}</b> has been sent to:\n"
-                f"<code>{esc(order['user_destination'])}</code>\n\n"
-                "Thank you for trading with us!"
-            )
+        user_msg = (
+            f"✅ <b>Order Completed!</b>\n\n"
+            f"🆔 Order ID: <code>{esc(order_id)}</code>\n"
+            f"💵 {fmt_usdt(order['usdt_amount'])} USDT · {fmt_inr(order['inr_amount'])}\n"
+            "Your funds have been processed."
+        )
+        admin_badge = "✅ <b>APPROVED &amp; COMPLETED</b>"
     else:
-        user_text = (
-            "❌ <b>Your order was rejected.</b>\n\n"
-            f"🆔 Order: <code>{esc(order_id)}</code>\n"
-            f"💵 {fmt_usdt(order['usdt_amount'])} USDT · {fmt_inr(order['inr_amount'])}\n\n"
-            "The payment or transaction could not be verified. "
-            "If you believe this is a mistake, please contact support with your Order ID."
+        user_msg = (
+            f"❌ <b>Order Rejected</b>\n\n"
+            f"🆔 Order ID: <code>{esc(order_id)}</code>\n"
+            f"💵 {fmt_usdt(order['usdt_amount'])} USDT · {fmt_inr(order['inr_amount'])}\n"
+            "Please contact support if you have questions."
         )
-    try:
-        await context.bot.send_message(
-            chat_id=order["user_id"],
-            text=user_text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=MAIN_MENU,
-        )
-    except TelegramError as exc:
-        logger.warning("Could not notify user %s for %s: %s", order["user_id"], order_id, exc)
+        admin_badge = "❌ <b>REJECTED</b>"
 
-
-# ---------------------------------------------------------------------------
-# Error handler
-# ---------------------------------------------------------------------------
-
-
-async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    logger.error("Unhandled error while processing update", exc_info=context.error)
-    if isinstance(update, Update) and update.effective_message:
+    if order:
         try:
-            await update.effective_message.reply_text(
-                "⚠️ Something went wrong. Please try again.", reply_markup=MAIN_MENU
+            await context.bot.send_message(
+                chat_id=order["user_id"], text=user_msg, parse_mode=ParseMode.HTML
             )
-        except TelegramError:
-            pass
+        except TelegramError as exc:
+            logger.warning("Could not notify user %s for %s: %s", order["user_id"], order_id, exc)
+
+    try:
+        updated_text = f"{admin_badge}\n\n" + order_summary_html(order) if order else admin_badge
+        if query.message.photo:
+            await query.edit_message_caption(caption=updated_text, parse_mode=ParseMode.HTML)
+        else:
+            await query.edit_message_text(text=updated_text, parse_mode=ParseMode.HTML)
+    except TelegramError:
+        pass
 
 
 # ---------------------------------------------------------------------------
-# aiohttp keep-alive server
+# Health check web server (for Render / Koyeb)
 # ---------------------------------------------------------------------------
 
 
-async def health(_: web.Request) -> web.Response:
-    return web.Response(text="Bot is running", status=200)
+async def _health_handler(_request: web.Request) -> web.Response:
+    return web.Response(text="OK")
 
 
-async def start_web_server(application: Application) -> None:
-    web_app = web.Application()
-    web_app.router.add_get("/", health)       # GET + HEAD (UptimeRobot)
-    web_app.router.add_get("/health", health)
-    runner = web.AppRunner(web_app, access_log=None)
+async def _start_health_server() -> web.AppRunner:
+    app = web.Application()
+    app.router.add_get("/", _health_handler)
+    app.router.add_get("/health", _health_handler)
+    runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, host="0.0.0.0", port=PORT)
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    application.bot_data["web_runner"] = runner
     logger.info("Health-check server listening on 0.0.0.0:%s", PORT)
-
-
-async def post_init(application: Application) -> None:
-    await start_web_server(application)
-    me = await application.bot.get_me()
-    logger.info("Bot @%s started. Admins: %s", me.username, sorted(ADMIN_IDS))
-
-
-async def post_shutdown(application: Application) -> None:
-    runner: Optional[web.AppRunner] = application.bot_data.get("web_runner")
-    if runner is not None:
-        await runner.cleanup()
-        logger.info("Health-check server stopped")
+    return runner
 
 
 # ---------------------------------------------------------------------------
-# Application wiring
+# Entrypoint
 # ---------------------------------------------------------------------------
 
 
-def build_application() -> Application:
-    application = (
-        ApplicationBuilder()
-        .token(BOT_TOKEN)
-        .post_init(post_init)
-        .post_shutdown(post_shutdown)
-        .build()
-    )
+async def _run_bot() -> None:
+    if not BOT_TOKEN:
+        logger.error("BOT_TOKEN environment variable is missing.")
+        sys.exit(1)
 
-    proof_filter = (filters.TEXT & ~filters.COMMAND & ~MENU_TEXT_FILTER) | filters.PHOTO | filters.Document.IMAGE
+    init_db()
+    runner = await _start_health_server()
 
-    exchange_conv = ConversationHandler(
+    app: Application = ApplicationBuilder().token(BOT_TOKEN).build()
+
+    conv_handler = ConversationHandler(
         entry_points=[
             MessageHandler(filters.Text([BTN_BUY]), buy_start),
             MessageHandler(filters.Text([BTN_SELL]), sell_start),
-            CommandHandler("buy", buy_start),
-            CommandHandler("sell", sell_start),
         ],
         states={
             BUY_AMOUNT: [MessageHandler(FREE_TEXT, buy_amount)],
             BUY_WALLET: [MessageHandler(FREE_TEXT, buy_wallet)],
-            BUY_PROOF: [MessageHandler(proof_filter, buy_proof)],
+            BUY_PROOF: [
+                MessageHandler(
+                    filters.PHOTO | filters.Document.IMAGE | FREE_TEXT, buy_proof
+                )
+            ],
             SELL_AMOUNT: [MessageHandler(FREE_TEXT, sell_amount)],
             SELL_DEST: [MessageHandler(FREE_TEXT, sell_destination)],
-            SELL_PROOF: [MessageHandler(proof_filter, sell_proof)],
+            SELL_PROOF: [
+                MessageHandler(
+                    filters.PHOTO | filters.Document.IMAGE | FREE_TEXT, sell_proof
+                )
+            ],
         },
         fallbacks=[
             CommandHandler("cancel", cancel),
             CommandHandler("start", start),
+            MessageHandler(filters.Text([BTN_BUY]), buy_start),
+            MessageHandler(filters.Text([BTN_SELL]), sell_start),
             MessageHandler(filters.Text([BTN_RATES]), live_rates),
             MessageHandler(filters.Text([BTN_ORDERS]), my_orders),
         ],
-        allow_reentry=True,
-        name="exchange_conversation",
-        persistent=False,
     )
 
-    application.add_handler(exchange_conv)
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("cancel", cancel))
-    application.add_handler(CommandHandler("rates", live_rates))
-    application.add_handler(CommandHandler("orders", my_orders))
-    application.add_handler(MessageHandler(filters.Text([BTN_RATES]), live_rates))
-    application.add_handler(MessageHandler(filters.Text([BTN_ORDERS]), my_orders))
-    application.add_handler(CommandHandler("setrates", setrates))
-    application.add_handler(CommandHandler("setpayment", setpayment))
-    application.add_handler(CommandHandler("pending", pending))
-    application.add_handler(CallbackQueryHandler(order_decision, pattern=r"^ord_(ok|no):"))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, unknown_text))
-    application.add_error_handler(error_handler)
-    return application
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("rates", live_rates))
+    app.add_handler(CommandHandler("orders", my_orders))
+    app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(CommandHandler("setrates", setrates))
+    app.add_handler(CommandHandler("setpayment", setpayment))
+    app.add_handler(CommandHandler("pending", pending))
+    app.add_handler(CallbackQueryHandler(order_decision, pattern=r"^ord_(ok|no):"))
+    app.add_handler(conv_handler)
+    app.add_handler(MessageHandler(filters.Text([BTN_RATES]), live_rates))
+    app.add_handler(MessageHandler(filters.Text([BTN_ORDERS]), my_orders))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, unknown_text))
+
+    logger.info("Starting bot polling...")
+    try:
+        await app.initialize()
+        await app.start()
+        await app.updater.start_polling(drop_pending_updates=True)
+        while True:
+            await asyncio.sleep(3600)
+    finally:
+        await app.updater.stop()
+        await app.stop()
+        await app.shutdown()
+        await runner.cleanup()
 
 
 def main() -> None:
-    if not BOT_TOKEN:
-        logger.critical("BOT_TOKEN is not set. Export it as an environment variable and restart.")
-        sys.exit(1)
-    init_db()
-    application = build_application()
-    application.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(_run_bot())
+    finally:
+        loop.close()
 
 
 if __name__ == "__main__":
