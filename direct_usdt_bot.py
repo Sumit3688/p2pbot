@@ -20,7 +20,8 @@ from telegram.ext import (
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 PORT = int(os.environ.get("PORT", 10000))
-WALLET_BEP20 = os.environ.get("WALLET_BEP20", "0xYOUR_BEP20_ADDRESS")
+WALLET_BEP20 = os.environ.get("WALLET_BEP20", "0x9700cE26BcD88be64313478Ad309AA097e75f35b")
+WELCOME_PHOTO = os.environ.get("WELCOME_PHOTO", "welcome.jpg")  # local file path ya HTTPS URL
 ADMIN_IDS = {
     int(x.strip())
     for x in os.environ.get("ADMIN_IDS", "").split(",")
@@ -29,14 +30,14 @@ ADMIN_IDS = {
 
 STATS_FILE = Path("stats.json")
 
-# --- YAHAN GLOBAL STATS CHANGE KARO ---
+# --- SIRF YAHAN STATS BADLO ---
 DEFAULT_STATS = {
     "total_safe_sold_usd": 120000.00,
     "today_safe_sold_usd": 450.00,
     "deals_completed": 850,
 }
 
-# --- YAHAN RATES CHANGE KARO ---
+# --- SIRF YAHAN RATES BADLO ---
 RATES = {
     "UPI": [
         (10, 600, 99.0),
@@ -73,14 +74,9 @@ def load_stats() -> dict:
         STATS_FILE.write_text(json.dumps(DEFAULT_STATS, indent=2))
         return DEFAULT_STATS.copy()
     try:
-        data = json.loads(STATS_FILE.read_text())
-        return {**DEFAULT_STATS, **data}
+        return {**DEFAULT_STATS, **json.loads(STATS_FILE.read_text())}
     except Exception:
         return DEFAULT_STATS.copy()
-
-
-def save_stats(data: dict) -> None:
-    STATS_FILE.write_text(json.dumps(data, indent=2))
 
 
 def format_rates(rail: str) -> str:
@@ -100,34 +96,40 @@ async def health(request: web.Request) -> web.Response:
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.clear()
-    await update.message.reply_text(
-        "★ Welcome to P2P Bot, where you can Sell & Buy Crypto Easily\n\nWhat is your objective?",
-        reply_markup=MAIN_MENU,
-    )
+    caption = "★ Welcome To P2P BOT, where you can Sell & Buy Crypto Easily 💧\n\nWhat is your objective?"
 
+    photo_sent = False
+    if WELCOME_PHOTO.startswith(("http://", "https://")):
+        try:
+            await update.message.reply_photo(photo=WELCOME_PHOTO, caption=caption, reply_markup=MAIN_MENU)
+            photo_sent = True
+        except Exception:
+            photo_sent = False
+    elif Path(WELCOME_PHOTO).exists():
+        with open(WELCOME_PHOTO, "rb") as img:
+            await update.message.reply_photo(photo=img, caption=caption, reply_markup=MAIN_MENU)
+            photo_sent = True
 
-async def setstats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user_id = update.effective_user.id
-    if ADMIN_IDS and user_id not in ADMIN_IDS:
-        return
-    # Usage: /setstats <total_usd> <today_usd> <deals>
-    if len(context.args) != 3:
-        await update.message.reply_text("Usage: /setstats 150000 500 900")
-        return
-    try:
-        stats = {
-            "total_safe_sold_usd": float(context.args[0]),
-            "today_safe_sold_usd": float(context.args[1]),
-            "deals_completed": int(context.args[2]),
-        }
-        save_stats(stats)
-        await update.message.reply_text("Global stats updated.")
-    except ValueError:
-        await update.message.reply_text("Invalid numbers.")
+    if not photo_sent:
+        await update.message.reply_text(caption, reply_markup=MAIN_MENU)
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = (update.message.text or "").strip()
+
+    if text == "SAFE SELL [EXPRESS]":
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("UPI", callback_data="rail:UPI"),
+                    InlineKeyboardButton("IMPS", callback_data="rail:IMPS"),
+                    InlineKeyboardButton("CDM", callback_data="rail:CDM"),
+                ],
+                [InlineKeyboardButton("⬅ BACK", callback_data="back:menu")],
+            ]
+        )
+        await update.message.reply_text("Select payment method:", reply_markup=kb)
+        return
 
     if text == "Global Stats":
         s = load_stats()
@@ -138,21 +140,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             f"🔥 Total SAFE-SOLD Deals Completed: {s['deals_completed']}"
         )
         await update.message.reply_text(msg, reply_markup=MAIN_MENU)
-        return
-
-    if text == "SAFE SELL [EXPRESS]":
-        kb = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton("UPI", callback_data="rail:UPI"),
-                    InlineKeyboardButton("IMPS", callback_data="rail:IMPS"),
-                ],
-                [
-                    InlineKeyboardButton("CDM", callback_data="rail:CDM"),
-                ],
-            ]
-        )
-        await update.message.reply_text("Select payment method:", reply_markup=kb)
         return
 
     if text == "WALLET 💰":
@@ -171,7 +158,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.message.reply_text("Ad posting is currently paused.", reply_markup=MAIN_MENU)
         return
 
-    # Agar user ne sell amount type kiya hai
     if context.user_data.get("awaiting_amount"):
         rail = context.user_data.get("rail", "UPI")
         try:
@@ -182,10 +168,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         rate = next((r for lo, hi, r in RATES[rail] if lo <= amt <= hi), None)
         if rate is None:
-            await update.message.reply_text(f"{rail} ke slab mein amount fit nahi ho raha.")
+            await update.message.reply_text("Is slab mein amount fit nahi ho raha.")
             return
 
-        inr = amt * rate
         context.user_data["awaiting_amount"] = False
         kb = InlineKeyboardMarkup(
             [
@@ -193,16 +178,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 [InlineKeyboardButton("⬅ BACK", callback_data="back:menu")],
             ]
         )
-        msg = (
-            f"💎 Token: USDT\n🔗 Network: BEP20\n\n"
-            f"Pay on address below 👇:\n`{WALLET_BEP20}`\n\n"
-            f"Amount: ${amt:,.2f} | Rate: ₹{rate:.1f} | Total: ₹{inr:,.2f}\n"
-            f"Payment ke baad CHECK PAYMENT ✅ dabao."
+        await update.message.reply_text(
+            f"💎 Token: USDT\n🔗 Network: BEP20\n\n`{WALLET_BEP20}`\n\n"
+            f"Amount: ${amt:,.2f} | Rate: ₹{rate:.1f} | Total: ₹{amt * rate:,.2f}",
+            parse_mode="Markdown",
+            reply_markup=kb,
         )
-        await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=kb)
-        return
-
-    await update.message.reply_text("Menu se option choose karo.", reply_markup=MAIN_MENU)
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -210,36 +191,28 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not query:
         return
 
-    # 1) Sabse pehle answer — yahi loading spinner turant hatata hai
+    # Loading spinner hatane ke liye turant answer
     try:
         await query.answer()
     except Exception:
         pass
 
     data = query.data or ""
-
     if data.startswith("rail:"):
         rail = data.split(":", 1)[1]
         if rail in RATES:
             context.user_data["rail"] = rail
             context.user_data["awaiting_amount"] = True
-            kb = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("⬅ BACK", callback_data="back:menu")]]
-            )
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅ BACK", callback_data="back:menu")]])
             await query.edit_message_text(format_rates(rail), reply_markup=kb)
 
     elif data == "check_pay":
-        kb = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("⬅ BACK", callback_data="back:menu")]]
-        )
-        await query.edit_message_text(
-            "Payment proof / TXID yahan bhejo ya admin confirmation ka wait karo.",
-            reply_markup=kb,
-        )
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅ BACK", callback_data="back:menu")]])
+        await query.edit_message_text("Payment proof / TXID bhejo.", reply_markup=kb)
 
     elif data == "back:menu":
         context.user_data["awaiting_amount"] = False
-        await query.edit_message_text("Main menu open hai. Niche buttons use karo.")
+        await query.delete_message()
 
 
 async def main() -> None:
@@ -252,7 +225,6 @@ async def main() -> None:
 
     bot_app = ApplicationBuilder().token(BOT_TOKEN).build()
     bot_app.add_handler(CommandHandler("start", start))
-    bot_app.add_handler(CommandHandler("setstats", setstats_cmd))
     bot_app.add_handler(CallbackQueryHandler(on_callback))
     bot_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
